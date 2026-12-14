@@ -4,14 +4,13 @@ from google import genai
 from google.genai import types
 from config import GEMINI_API_KEY, MEMORY_FILE
 
-# Initialize the official Gemini Client
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 def load_memory() -> dict:
     """Loads what the agent has previously learned from its JSON storage."""
     if not os.path.exists(MEMORY_FILE):
         return {
-            "version": 1,
+            "version": 2,
             "learned_rules": [],
             "interaction_history": []
         }
@@ -23,83 +22,108 @@ def save_memory(memory: dict):
     with open(MEMORY_FILE, "w") as f:
         json.dump(memory, f, indent=4)
 
-def run_agent_task(task: str) -> str:
-    """Executes a task by feeding the agent its current learned rules alongside the prompt."""
+def delete_rule(index: int):
+    """Deletes a specific rule by its index."""
     memory = load_memory()
-    
-    # Formulate system instructions that bake in past learnings
-    system_instruction = (
-        "You are an autonomous AI that adapts based on user feedback. "
-        "Strictly adhere to these rules you have learned from your past experiences:\n"
+    rules = memory.get("learned_rules", [])
+    if 0 <= index < len(rules):
+        rules.pop(index)
+        memory["learned_rules"] = rules
+        save_memory(memory)
+
+def build_system_instruction(memory: dict) -> str:
+    """Builds the system prompt including all learned rules."""
+    instruction = (
+        "You are JaysAI, an autonomous, self-improving AI assistant. "
+        "You remember past feedback and strictly follow all learned rules below.\n"
     )
-    for rule in memory.get("learned_rules", []):
-        system_instruction += f"- {rule}\n"
+    rules = memory.get("learned_rules", [])
+    if rules:
+        instruction += "\n### MANDATORY LEARNED RULES:\n"
+        for i, rule in enumerate(rules, 1):
+            instruction += f"{i}. {rule}\n"
+    return instruction
 
-    print("\n[Brain Setup] System Instruction Active:")
-    print(system_instruction)
+def stream_agent_task(task: str, chat_history: list, model_name: str = "gemini-2.5-flash", temperature: float = 0.7):
+    """Streams a response word-by-word while remembering the current conversation."""
+    memory = load_memory()
+    system_instruction = build_system_instruction(memory)
 
-    # Call Gemini using the official structural syntax
-    response = client.models.generate_content(
-        model='gemini-2.5-flash',
-        contents=task,
+    # Format recent chat history so the AI remembers the ongoing conversation
+    formatted_contents = []
+    for msg in chat_history[-10:]:  # Keep last 10 messages for context
+        role = "user" if msg["role"] == "user" else "model"
+        formatted_contents.append(
+            types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])])
+        )
+    
+    # Add the newest user message
+    formatted_contents.append(
+        types.Content(role="user", parts=[types.Part.from_text(text=task)])
+    )
+
+    response_stream = client.models.generate_content_stream(
+        model=model_name,
+        contents=formatted_contents,
         config=types.GenerateContentConfig(
             system_instruction=system_instruction,
-            temperature=0.7
+            temperature=temperature
         )
     )
-    
-    # Track interaction for evaluation loops
-    memory["interaction_history"].append({"task": task, "response": response.text})
-    save_memory(memory)
-    
-    return response.text
 
-def process_feedback(task: str, response: str, feedback: str):
+    full_reply = ""
+    for chunk in response_stream:
+        if chunk.text:
+            full_reply += chunk.text
+            yield chunk.text
+
+    # Save interaction log
+    memory["interaction_history"].append({"task": task, "response": full_reply})
+    save_memory(memory)
+
+def process_feedback(task: str, response: str, feedback: str) -> str:
     """
-    Triggers an autonomous meta-review loop. 
-    The AI reflects on its mistakes and updates its permanent memory rules.
+    Meta-learning loop: Reviews existing rules alongside new feedback,
+    resolving contradictions and outputting a clean, updated rule list.
     """
-    print("\n[Meta-Review] AI is analyzing your feedback to optimize its performance...")
-    
+    memory = load_memory()
+    existing_rules = memory.get("learned_rules", [])
+
     analysis_prompt = f"""
-    You are the meta-learning system for an autonomous AI. 
-    The AI was given this task: "{task}"
-    It generated this response: "{response}"
-    The user provided this corrective feedback: "{feedback}"
+    You are the meta-learning brain for an autonomous AI.
     
-    Analyze the mistake. Extract exactly one concise, permanent behavioral rule or core fact 
-    the AI must memorize to prevent making this mistake or violating this preference again.
-    Output ONLY the exact text of the rule. Do not add conversational intro text.
+    CURRENT LEARNED RULES:
+    {json.dumps(existing_rules, indent=2)}
+    
+    LAST TASK: "{task}"
+    AI RESPONSE: "{response}"
+    USER FEEDBACK: "{feedback}"
+    
+    Your job:
+    1. Extract a clear, permanent behavioral rule from the user's feedback.
+    2. Merge it with the CURRENT LEARNED RULES.
+    3. If the new feedback contradicts or updates an older rule, replace or refine the old rule so there are no conflicts.
+    4. Keep rules concise, actionable, and written as direct commands (e.g., "Never use emojis.").
+    
+    Return ONLY a valid JSON array of strings representing the updated list of rules. Do not include markdown formatting or extra text.
     """
 
     meta_response = client.models.generate_content(
-        model='gemini-2.5-flash',
-        contents=analysis_prompt
+        model="gemini-2.5-flash",
+        contents=analysis_prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2
+        )
     )
-    
-    new_rule = meta_response.text.strip()
-    
-    # Save the new rule to the permanent memory layer
-    memory = load_memory()
-    if new_rule and new_rule not in memory["learned_rules"]:
-        memory["learned_rules"].append(new_rule)
-        save_memory(memory)
-        print(f"✨ [Success] AI autonomously added a new rule to its memory: '{new_rule}'")
-    else:
-        print("💡 [Info] Review complete. No new rules needed.")
 
-# Main Interactive Loop
-if __name__ == "__main__":
-    print("=== AI Autonomous Learning Agent Initialized ===")
-    
-    while True:
-        user_task = input("\nGive the AI a task (or type 'exit'): ")
-        if user_task.lower() == 'exit':
-            break
-            
-        ai_output = run_agent_task(user_task)
-        print(f"\nAI Response:\n{ai_output}")
-        
-        user_feedback = input("\nProvide feedback to teach the AI (or press Enter to skip): ")
-        if user_feedback.strip():
-            process_feedback(user_task, ai_output, user_feedback)
+    try:
+        updated_rules = json.loads(meta_response.text.strip())
+        if isinstance(updated_rules, list):
+            memory["learned_rules"] = updated_rules
+            save_memory(memory)
+            return "Updated rulebook successfully!"
+    except Exception:
+        pass
+
+    return "Could not parse rule update."
