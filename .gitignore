@@ -1,0 +1,11 @@
+# Python environment artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# Local data & environment files
+.env
+agent_memory.json
